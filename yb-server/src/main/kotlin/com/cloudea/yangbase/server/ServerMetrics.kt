@@ -511,6 +511,9 @@ class ServerMetrics(
             reg.help("yb_memtable_entries", "全部分片的 MemTable 条目数")
             reg.help("yb_sst_files", "各层级的 SST 文件数")
             reg.help("yb_sst_rows", "各层级的行数（近似，来自 manifest）")
+            reg.help("yb_meta_retries_total", "MS 客户端重试次数，按原因分。not_leader=在等一次选举完成，unreachable=联系不上")
+            reg.help("yb_meta_term_changes_total", "客户端观测到的领导权变更次数。与重试次数一起看：都涨说明换人在打断请求")
+            reg.help("yb_meta_lock_invalidated_total", "★ 因任期变化被判失效的锁（§4.4 锁表不持久化）。非零说明有事务因换人丢失了锁，需按 1213 重试")
             reg.collector {
                 val m = ACTIVE
                 if (m == null) {

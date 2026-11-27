@@ -3,6 +3,8 @@ package com.cloudea.yangbase.ms
 import com.cloudea.yangbase.common.MySqlErrors
 import com.cloudea.yangbase.common.ShardId
 import com.cloudea.yangbase.common.encode
+import com.cloudea.yangbase.common.metrics.Counter
+import com.cloudea.yangbase.common.metrics.MetricsRegistry
 import com.cloudea.yangbase.common.SqlException
 import com.cloudea.yangbase.storage.LeaseProvider
 import com.cloudea.yangbase.storage.ShardLease
@@ -43,6 +45,11 @@ class MetaServiceClient(
     private val leaseTtlMillis: Long = 15_000,
     batchMillis: Long = 1_000,
     logicalBits: Int = 18,
+    /**
+     * 指标注册表。**可为 null**：MS 客户端在测试与基准里会被单独构造，
+     * 那时不该被迫建一个全局注册表。传 null 就只是不导出计数，行为完全一致。
+     */
+    metrics: MetricsRegistry? = null,
 ) : CoordinationService {
 
     override val kind = "ms"
@@ -81,6 +88,28 @@ class MetaServiceClient(
     val unreachable = AtomicLong(0)
 
     /**
+     * ★ 重试次数，按原因分（issue #30 的验收项：`/metrics` 必须看得见重试与原因）。
+     *
+     * 口径是**重试**而不是**失败**：只有「这一次尝试之后还会再试一次」才 +1。
+     * 最后一次尝试失败不计入——它不带来额外延迟，而是直接变成调用方看到的错误。
+     * 两个数分开的理由见 [call]：NotLeader 是「选好了新的、等它上任」，
+     * Unreachable 是「联系不上，可能是进程或网络」，排查方向完全不同。
+     */
+    private val retryNotLeader: Counter? = metrics?.counter("yb_meta_retries_total", "reason" to "not_leader")
+    private val retryUnreachable: Counter? = metrics?.counter("yb_meta_retries_total", "reason" to "unreachable")
+
+    /**
+     * 观测到的任期上调次数（≈ 领导权变更次数，从客户端视角）。
+     *
+     * 它与 `yb_meta_retries_total` 一起看才有意义：任期在涨但重试不多，说明重定向很干净；
+     * 两者一起涨说明每次换人都在打断请求，那时要调的是选举稳定性而不是客户端退避。
+     */
+    private val termChanges: Counter? = metrics?.counter("yb_meta_term_changes_total")
+
+    /** 因为任期变化而在释放时判定为「已失效」的锁（§4.4：锁表不持久化）。 */
+    private val lockInvalidated: Counter? = metrics?.counter("yb_meta_lock_invalidated_total")
+
+    /**
      * 发一个请求到集群，自动处理重定向与跟随者。
      *
      * 顺序是刻意的：**先试已知领导者**（稳态下一次成功），失败再按顺序试其他节点
@@ -111,6 +140,10 @@ class MetaServiceClient(
                 lastError = e
             }
             if (System.currentTimeMillis() >= deadline) break
+            // 走到这里 = 还会再试一次。按**最后一次失败的原因**计数：
+            // 一次请求的多次重试里，「原因构成」正是我们想知道的东西
+            if (sawNotLeader && lastError !is MetaUnreachableException) retryNotLeader?.inc()
+            else retryUnreachable?.inc()
             // 选举窗口内的重试间隔：选举超时是 500ms–1s，取 50ms 足够细，
             // 而 3 秒的预算意味着这里有大约 60 次机会——够跨过一次完整的选举
             kotlinx.coroutines.delay(50)
@@ -176,7 +209,11 @@ class MetaServiceClient(
         while (true) {
             val seen = maxSeenTerm.get()
             if (term <= seen) return
-            if (maxSeenTerm.compareAndSet(seen, term)) return
+            if (maxSeenTerm.compareAndSet(seen, term)) {
+                // 0 → 首次看到任期不算「换人」：那是刚连上，不是更替
+                if (seen > 0) termChanges?.inc()
+                return
+            }
         }
     }
 
@@ -348,6 +385,7 @@ class MetaServiceClient(
             runCatching { call(MetaRequest.Unlock(handle.token)) }
             if (granted != null && granted < maxSeenTerm.get()) {
                 invalidated.incrementAndGet()
+                lockInvalidated?.inc()
             }
         }
 

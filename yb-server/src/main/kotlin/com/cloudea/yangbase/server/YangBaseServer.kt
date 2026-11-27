@@ -166,6 +166,9 @@ class YangBaseServer(
                     nodeId = config.nodeId,
                     leaseTtlMillis = config.leaseTtlMillis,
                     batchMillis = batchMillis,
+                    // 重试/任期/锁失效计数（issue #30）：不传就等于这些量在 /metrics 上不存在，
+                    // 而「领导权变更期间到底重试了几次」正是判断要不要加重试策略的唯一依据
+                    metrics = com.cloudea.yangbase.common.metrics.Metrics.registry,
                 )
             }
             else -> throw IllegalArgumentException(
