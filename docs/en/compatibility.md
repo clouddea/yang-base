@@ -475,18 +475,35 @@ Rationale: a local FS provides neither cross-process atomicity for conditional w
 while production depends on object-storage semantics" is the most dangerous class of defect source (design doc §3.3).
 With the flag present, a prominent warning is printed and the server continues.
 
-### 4.5.3 Commit Modes (`commit-mode`): `sync` by Default, `batch` and `async` Optional
+### 4.5.3 Commit Modes (`commit-mode`): `sync` by Default, `batch`, `local` and `async` Optional
 
 | Mode | Status | Semantics |
 |---|---|---|
 | `sync` | ✅ **factory default** | The group-commit writer ACKs only after the PUT is durable. **RPO = 0** (batching window 5 ms / 256 KB) |
 | `batch` | ✅ available | For high-throughput imports; **also waits for durability, RPO = 0**, just with a wider window (50 ms / 4 MB) ⇒ more PUT amortization, higher per-transaction latency |
+| `local` | ⚠️ available, **must be declared explicitly** | ACKs after an **fsync to a local disk WAL**, then uploads to object storage in the background in order. **Crash RPO = 0**, **node/disk-loss RPO > 0**, cross-CN visibility one round trip late |
 | `async` | ⚠️ available, **must be declared explicitly** | ACKs as soon as the PUT is **issued** (does not wait for it); a background coroutine completes the write. **RPO > 0**: a crash loses writes that were ACKed but not yet durable |
 
 ```bash
-# Deployment-level setting, chosen only here: sync (default) / batch / async
+# Deployment-level setting, chosen only here: sync (default) / batch / local / async
 ./gradlew :yb-server:run --args="--s3-bucket my-bucket --commit-mode batch"
 ```
+
+**`local`: local-disk WAL with write-behind upload** (write latency stops paying the object-store RTT):
+
+```bash
+./gradlew :yb-server:run --args="--s3-bucket my-bucket --commit-mode local --local-wal-dir /mnt/nvme/yb-wal"
+```
+
+- ACK happens after the batch is appended to `<local-wal-dir>/{table}/{partition}/e{epoch}/{seq}.wal` and `fsync`ed.
+  A background coroutine PUTs the objects in sequence order and deletes the local copy only after a successful PUT.
+- **Process crash: RPO = 0.** On restart, pending local batches are uploaded *before* WAL replay, so ACKed writes are still there.
+- **Node or disk loss: RPO > 0.** Un-uploaded batches live only on that disk. Do not put this directory on `tmpfs`,
+  and in deployments where CNs are disposable, either accept tail loss on node failure or stay on `sync`.
+- **Cross-CN visibility is one round trip late**, same as `async`.
+- Backpressure: the upload queue is bounded (64 batches); when it fills up the commit loop blocks instead of growing memory.
+- Observe with `yb_local_wal_pending_batches` (ACKed, still local-only) and `yb_local_wal_recovered_total`
+  (non-zero means the previous process crashed and recovery did its job).
 
 **What `async` actually gives up** (three things, and all three matter):
 
@@ -556,7 +573,7 @@ A server treating it as default behaviour would be closing that gate on the clie
 | DDL | locks the table in some cases | fully online (metadata operations), including index creation (§8.7) |
 | Unique constraint implementation | next-key locks | atomic duplicate detection on the index shard (one extra RTT across shards) |
 | **String comparison / collation** | per-column collation, default `utf8mb4_0900_ai_ci` (case-insensitive) | **always binary order** (equivalent to `utf8mb4_bin`); the reported collation name does not match the actual semantics, **see 4.3.1** |
-| **Commit mode** | — | deployment-level `--commit-mode`: `sync` (default) / `batch` / `async`. `async` has RPO > 0 and cross-CN visibility one round trip late, **see 4.5.3** |
+| **Commit mode** | — | deployment-level `--commit-mode`: `sync` (default) / `batch` / `local` / `async`. `local` has crash RPO = 0 but node-loss RPO > 0; `async` has RPO > 0 and cross-CN visibility one round trip late, **see 4.5.3** |
 | NULL position in `ORDER BY` | NULL sorts lowest | matches MySQL |
 | Next value after explicitly inserting a large value into an auto-increment column | value + 1 | value + 1 (✅ consistent) |
 | `information_schema` coverage | complete | common views are all present; some detail fields may be empty |

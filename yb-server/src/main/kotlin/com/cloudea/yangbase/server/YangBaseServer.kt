@@ -386,15 +386,25 @@ class YangBaseServer(
         // 看了太多遍文档之后只会记住前半句。所以：启动日志 + 指标 + 兼容性文档
         // 三处同时说，缺一处就有人会在一次重启后少掉一批数据。
         if (!effectiveCommitMode.waitForDurability) {
-            System.err.println(
-                "[YangBase] ⚠️⚠️ commit_mode=async：RPO > 0。" +
-                    "已向客户端确认但尚未落盘的写入（上限 ≈ " +
-                    "${com.cloudea.yangbase.storage.ASYNC_UPLOAD_QUEUE} 批 × " +
-                    "${effectiveCommitMode.windowMillis}ms 窗口）在进程崩溃时会丢；" +
-                    "并且 ACK 时对象还没落地，**其它 CN 立刻读看不到**（本 CN 读得到）。" +
-                    "监控看 yb_async_commit_inflight，非零就是当前失效窗口。" +
-                    "不需要这个语义请用 --commit-mode sync（默认）。",
-            )
+            if (effectiveCommitMode.localDisk) {
+                val dir = config.localWalDir ?: "${config.dataDir ?: "."}/local-wal"
+                System.err.println(
+                    "[YangBase] ⚠️ commit_mode=local：WAL 先写本地磁盘（$dir），后台再补传对象存储。" +
+                        "进程崩溃不丢（重启会先补传再重放）；**节点/磁盘丢失会丢尚未补传的已 ACK 写入**；" +
+                        "ACK 时对象还没落地，**其它 CN 立刻读看不到**（本 CN 读得到）。" +
+                        "监控看 yb_local_wal_pending_batches。需要节点故障也不丢请用 --commit-mode sync。",
+                )
+            } else {
+                System.err.println(
+                    "[YangBase] ⚠️⚠️ commit_mode=async：RPO > 0。" +
+                        "已向客户端确认但尚未落盘的写入（上限 ≈ " +
+                        "${com.cloudea.yangbase.storage.ASYNC_UPLOAD_QUEUE} 批 × " +
+                        "${effectiveCommitMode.windowMillis}ms 窗口）在进程崩溃时会丢；" +
+                        "并且 ACK 时对象还没落地，**其它 CN 立刻读看不到**（本 CN 读得到）。" +
+                        "监控看 yb_async_commit_inflight，非零就是当前失效窗口。" +
+                        "不需要这个语义请用 --commit-mode sync（默认）。",
+                )
+            }
         }
 
         engine = DatabaseEngine(
@@ -404,6 +414,14 @@ class YangBaseServer(
             nodeId = config.nodeId,
             cacheBytes = config.cacheBytes,
             commitMode = effectiveCommitMode,
+            // LOCAL 模式必须有一个本地目录；没显式配就退到 data-dir（或当前目录）下，
+            // 并在启动日志里把**解析后的绝对路径**打出来——静默落到意外路径比报错更坏。
+            localWalDir = if (effectiveCommitMode.localDisk) {
+                java.nio.file.Path.of(config.localWalDir ?: "${config.dataDir ?: "."}/local-wal")
+                    .toAbsolutePath()
+            } else {
+                null
+            },
             coordination = coordination,
             diskCache = config.diskCacheDir?.let {
                 com.cloudea.yangbase.storage.DiskCache(java.nio.file.Path.of(it), config.diskCacheBytes)
@@ -691,10 +709,12 @@ data class ServerConfig(
     val diskCacheBytes: Long = 10L * 1024 * 1024 * 1024,
     val memtableBytes: Long = 32L * 1024 * 1024,
     /**
-     * 提交档：`sync`（默认，RPO=0）/ `batch`（高吞吐导入，RPO=0）。
-     * `async` 会带来 RPO > 0，目前**未实现**（见 MysqlServer/Executor 的说明）。
+     * 提交档：`sync`（默认，RPO=0）/ `batch`（高吞吐导入，RPO=0）/
+     * `async`（ACK 早于对象落盘，进程崩溃丢尾部）/ `local`（WAL 先写本地磁盘再后台补传）。
      */
     val commitMode: String = "sync",
+    /** `commit-mode=local` 的本地 WAL 目录；为 null 时用 `<data-dir>/local-wal`。 */
+    val localWalDir: String? = null,
     /**
      * 协调模式（设计文档 §4.7 的 Q2 决策）。
      *
@@ -849,7 +869,8 @@ fun main(args: Array<String>) {
                                    都要切指针；不开这个开关，服务端会在能力探测阶段
                                    拒绝启动（默认行为）。打开前请读设计文档 §3.3
               --cache-mb <n>       块缓存大小，单位 MiB（默认 256）
-              --commit-mode <m>    提交档：sync（默认，RPO=0）/ batch（高吞吐导入，RPO=0）
+              --commit-mode <m>    提交档：sync（默认，RPO=0）/ batch（高吞吐导入，RPO=0）/ async / local
+              --local-wal-dir <d>  commit-mode=local 的本地 WAL 目录（默认 <data-dir>/local-wal）
               --role <r>           进程角色：cn（默认）/ ms（只跑元数据服务）/ both
               --coord-mode <m>     协调模式：single（默认，单 CN）/ objectstore / ms
               --tso-batch-ms <n>   时间戳窗口（毫秒）。默认：单 CN 模式 64000，多 CN 模式 1000。
@@ -909,6 +930,7 @@ fun main(args: Array<String>) {
         allowNonAtomicPointerSwitch = opts.containsKey("i-accept-nonatomic-pointer-switch"),
         cacheBytes = (opts["cache-mb"]?.toLongOrNull() ?: 256) * 1024 * 1024,
         commitMode = opts["commit-mode"] ?: "sync",
+        localWalDir = opts["local-wal-dir"],
         role = opts["role"] ?: "cn",
         coordMode = opts["coord-mode"] ?: "single",
         msPeers = (opts["ms-peers"] ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() },
@@ -989,7 +1011,8 @@ private fun parseCommitMode(s: String): com.cloudea.yangbase.storage.CommitMode 
     "batch" -> com.cloudea.yangbase.storage.CommitMode.BATCH
     // 启动时会在上面打一条显式的 RPO > 0 警告；这里不再重复解释
     "async" -> com.cloudea.yangbase.storage.CommitMode.ASYNC
-    else -> throw IllegalArgumentException("未知的 commit_mode '$s'（支持 sync / batch / async）")
+    "local" -> com.cloudea.yangbase.storage.CommitMode.LOCAL
+    else -> throw IllegalArgumentException("未知的 commit_mode '$s'（支持 sync / batch / async / local）")
 }
 
 private fun parseArgs(args: Array<String>): Map<String, String> {

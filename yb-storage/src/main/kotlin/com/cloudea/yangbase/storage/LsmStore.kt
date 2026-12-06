@@ -39,6 +39,12 @@ class LsmStore(
     private val nodeId: String,
     private val scope: CoroutineScope,
     private val commitMode: CommitMode = CommitMode.SYNC,
+    /**
+     * `commit_mode=local` 的本地 WAL 暂存根目录（建议放在本地 NVMe 上）。
+     *
+     * LOCAL 模式必须提供；其它模式传 null。目录结构见 [LocalWalSpool]。
+     */
+    private val localWalDir: java.nio.file.Path? = null,
     private val exactCount: Boolean = true,
     /**
      * 跳数索引的装配钩子（设计文档 §8.5）。
@@ -183,6 +189,9 @@ class LsmStore(
 
         val loaded = manifestStore.load(shard)
         if (loaded == null) {
+            // 从没被写过的分片：本地暂存只可能是「提交 manifest 之前崩掉」留下的，
+            // 而那些写入从未 ACK（写入路径要求 manifest 先存在）。清理即可。
+            if (commitMode.localDisk) localWalDir?.let { LocalWalSpool.clearShard(it, shard) }
             // 分片从没被写过。**只读模式下不创建 manifest**：创建它就是宣布
             // "我是写者"，而我们要么没有租约，要么（单进程模式）租约恒在手上。
             // 只读时给一个空视图，读会得到空集——与"这张表还没有数据"一致
@@ -200,6 +209,9 @@ class LsmStore(
         }
         manifest = loaded.first
         currentEtag = loaded.second
+        // ★ 本地 WAL 恢复必须在重放之前：这些批已经 ACK，但还只在本地盘上。
+        // 先补传成对象存储里的 WAL，重放才看得到它们（否则就是静默丢已确认的写入）。
+        recoverLocalWal(manifest)
         // ⚠️ 取**两者中较大的那个**：
         //  - 租约的 epoch 保证「换了写者就换前缀」，fencing 生效
         //  - manifest 里的 walEpoch 保证「RESTORE/PITR 主动抬高的 epoch」被尊重
@@ -241,7 +253,43 @@ class LsmStore(
         opened = true
     }
 
+    /**
+     * 把本地暂存里「已 ACK、未上传」的批补传成对象存储 WAL。
+     *
+     * 只认 **manifest 当前 epoch** 的目录：更老的 epoch 已被新写者接管（或 RESTORE 抬高），
+     * 重放不再看它们；更新的 epoch 说明 manifest 倒退过，两者都只能丢弃。
+     * 丢弃是 RPO > 0 的真实代价，但必须在日志里能看见。
+     */
+    private suspend fun recoverLocalWal(m: Manifest) {
+        if (!commitMode.localDisk) return
+        val root = localWalDir ?: return
+        val epochs = LocalWalSpool.existingEpochs(root, shard)
+        if (epochs.isEmpty()) return
+        for (e in epochs) {
+            val sp = LocalWalSpool.forShard(root, shard, e)
+            when {
+                e == m.walEpoch -> sp.recover(store, shard)
+                else -> {
+                    val n = sp.pendingSeqs().size
+                    sp.clear()
+                    if (n > 0) {
+                        System.err.println(
+                            "[yb] 警告: 分片 $shard 丢弃本地 WAL e$e 的 $n 批" +
+                                "（当前 manifest epoch=${m.walEpoch}）：该 epoch 已被接管",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun startWriter(epoch: Long) {
+        val spool = if (commitMode.localDisk) {
+            val root = localWalDir ?: error("commit_mode=local 必须配置 --local-wal-dir")
+            LocalWalSpool.forShard(root, shard, epoch)
+        } else {
+            null
+        }
         val w = WalWriter(
             store = store,
             shard = shard,
@@ -250,10 +298,17 @@ class LsmStore(
             // WAL 对象（恢复时那些内容只在内存里，再崩一次就没了）。
             // 同时也要高于 `manifest.seq`——manifest 代际与 WAL 序号是两个计数器，
             // 各自单调但互不相等（见 flushLocked 里对 walFlushedThroughSeq 的说明）。
-            // 取两者的最大值是最省事且安全的下界：序号跳过几个值没有任何代价
-            startSeq = maxOf(manifest.seq, maxSeenWalSeq, appliedThroughSeq) + 1,
+            // LOCAL 模式还要高于本地暂存里的最大序号：那批已经 ACK、还没上传，
+            // 被覆盖就是丢数据。取几者最大值是最省事且安全的下界，跳号没有代价。
+            startSeq = maxOf(
+                manifest.seq,
+                maxSeenWalSeq,
+                appliedThroughSeq,
+                spool?.maxPendingSeq() ?: -1L,
+            ) + 1,
             mode = commitMode,
             scope = scope,
+            spool = spool,
             onCommitted = { batches -> applyCommitted(batches) },
             // 每次组提交前校验一次租约（§7.2）。这是 fencing 的最后一道：
             // 前面几道拦的是"旧写者的对象不被采纳"，这一道拦的是"旧写者根本别写"。

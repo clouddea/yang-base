@@ -527,6 +527,37 @@ object Metrics {
 
     fun asyncCommitLost() = asyncLost.inc()
 
+    // ── LOCAL 提交（commit_mode=local：本地磁盘 WAL + 后台上传）──────────────
+    //
+    // 与 ASYNC 的区别是 RPO 的**边界**：进程崩溃不丢（有本地 fsync），
+    // 节点/磁盘丢失才丢。所以这里报的不是「在途量」，而是「本地还没补传的量」。
+
+    private val localWalPending = java.util.concurrent.atomic.AtomicLong(0)
+    private val localWalFailures = registry.counter("yb_local_wal_upload_failures_total")
+    private val localWalRecovered = registry.counter("yb_local_wal_recovered_total")
+
+    init {
+        registry.help(
+            "yb_local_wal_pending_batches",
+            "commit_mode=local 下已 ACK、只落在本地磁盘、尚未补传到对象存储的批数；" +
+                "它同时是「节点此刻消失会丢多少」的上界",
+        )
+        registry.help("yb_local_wal_upload_failures_total", "local 模式后台上传失败的重试次数")
+        registry.help(
+            "yb_local_wal_recovered_total",
+            "启动时从本地磁盘补传成功的批数。非零说明上一个进程崩过、且恢复生效了",
+        )
+        registry.gauge("yb_local_wal_pending_batches", emptyList()) { localWalPending.get().toDouble() }
+    }
+
+    fun localWalPendingInc() = localWalPending.incrementAndGet()
+
+    fun localWalPendingDec() = localWalPending.decrementAndGet()
+
+    fun localWalUploadFailure() = localWalFailures.inc()
+
+    fun onLocalWalRecovered() = localWalRecovered.inc()
+
     // ── 租约（§4.3 / §12.5）───────────────────────────────────────
     //
     // 只在 `--coord-mode objectstore` 下会被触发：单机模式用 SingleProcessLease，

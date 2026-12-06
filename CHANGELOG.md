@@ -12,6 +12,26 @@ pretending not to have any.
 
 ## [Unreleased]
 
+### Added
+
+- **`commit_mode=local`: local-disk WAL with write-behind upload.** The commit path is now
+  "append to a local WAL file, `fsync`, ACK"; a background coroutine uploads the objects in
+  sequence order and deletes the local copy only after a successful PUT. Write latency no longer
+  pays the object-store RTT. **Process crash RPO = 0** (pending local batches are uploaded before
+  WAL replay on restart); **node/disk loss RPO > 0** (un-uploaded batches live only on that disk),
+  and cross-CN visibility is one round trip late. New flags: `--commit-mode local`,
+  `--local-wal-dir <dir>` (defaults to `<data-dir>/local-wal`). New metrics:
+  `yb_local_wal_pending_batches`, `yb_local_wal_upload_failures_total`,
+  `yb_local_wal_recovered_total`. Details: `docs/{en,zh}/compatibility.md` §4.5.3.
+- MS client retry accounting by reason; failovers and lease-invalidations are now visible on
+  `/metrics` (first step of #30).
+
+### Known issues
+
+- `commit_mode=local` needs a **persistent** local disk. On deployments where a CN's disk is
+  destroyed with the node, tail writes can be lost on node failure; `sync` remains the safe default.
+
+
 ## [0.2.0] - 2026-11-16
 
 CI hardening release. There are no engine changes and no on-disk format changes: a 0.1.0 data

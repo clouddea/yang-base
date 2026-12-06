@@ -308,7 +308,13 @@ object WalCodec {
 }
 
 /** 提交模式。出厂默认 [SYNC]——见设计文档 §6.3.4 与 §16.1 Q1。 */
-enum class CommitMode(val windowMillis: Long, val maxBatchBytes: Int, val waitForDurability: Boolean) {
+enum class CommitMode(
+    val windowMillis: Long,
+    val maxBatchBytes: Int,
+    val waitForDurability: Boolean,
+    /** 是否走「本地磁盘 WAL + 后台上传」（见 [LocalWalSpool]）。 */
+    val localDisk: Boolean = false,
+) {
     /** 出厂默认。RPO = 0。 */
     SYNC(5, 256 * 1024, true),
 
@@ -329,6 +335,21 @@ enum class CommitMode(val windowMillis: Long, val maxBatchBytes: Int, val waitFo
      *    所以它**不是强一致**，是「本 CN 不丢（进程不挂）且可能暂时对外不可见」。
      */
     ASYNC(100, 4 * 1024 * 1024, false),
+
+    /**
+     * **本地磁盘 WAL**（`--commit-mode local`，必须配 `--local-wal-dir`）。
+     *
+     * 提交路径：追加本地文件 → fsync → ACK；对象存储 PUT 由后台顺序补传。
+     * 写延迟不再吃对象存储的 RTT，小事务吞吐显著提升。
+     *
+     * 语义边界：
+     *  - **进程崩溃 RPO = 0**：ACK 前已 fsync，重启后本地暂存先补传、再重放。
+     *  - **节点/磁盘丢失 RPO > 0**：未补传的批随机器一起消失。
+     *  - **跨 CN 可见性晚一个 RTT**：与 ASYNC 相同。
+     *  - **本地磁盘必须持久**：容器/VM 的临时盘在节点销毁时一并消失，
+     *    这种部署下应退回 `sync`，或者接受节点故障丢尾部写入。
+     */
+    LOCAL(5, 256 * 1024, false, localDisk = true),
     ;
 
     companion object {
@@ -336,7 +357,8 @@ enum class CommitMode(val windowMillis: Long, val maxBatchBytes: Int, val waitFo
             "sync" -> SYNC
             "batch" -> BATCH
             "async" -> ASYNC
-            else -> throw IllegalArgumentException("未知的提交模式: $s（可选 sync/batch/async）")
+            "local" -> LOCAL
+            else -> throw IllegalArgumentException("未知的提交模式: $s（可选 sync/batch/async/local）")
         }
     }
 }
@@ -363,6 +385,12 @@ class WalWriter(
     startSeq: Long,
     private val mode: CommitMode = CommitMode.SYNC,
     private val scope: CoroutineScope,
+    /**
+     * `commit_mode=local` 的本地磁盘暂存区。非 LOCAL 模式必须为 null。
+     *
+     * 构造时**不做**恢复：恢复要在 WAL 重放之前、由 `LsmStore.open` 显式完成。
+     */
+    private val spool: LocalWalSpool? = null,
     /**
      * 提交成功后的回调，**严格按 WAL 提交顺序**在同一条协程上被调用。
      *
@@ -392,8 +420,12 @@ class WalWriter(
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
-        // 部署级语义上报一次：`yb_commit_mode_rpo_gt0` 就是「这个实例答应了你什么」
+        // 部署级语义上报一次：`yb_commit_mode_rpo_gt0` 就是「这个实例答应了你什么」。
+        // LOCAL 也是 RPO > 0——不是对进程崩溃，而是对节点/磁盘丢失。
         Metrics.setCommitModeRpoGt0(!mode.waitForDurability)
+        require(mode.localDisk == (spool != null)) {
+            "commit_mode=${mode.name.lowercase()} 与本地 WAL 暂存区的配置不匹配"
+        }
     }
 
     /**
@@ -513,6 +545,27 @@ class WalWriter(
                         Metrics.commitDuration.observe((now - p.startedNanos) / 1e9)
                         p.done.complete(CommitResult(mySeq, true))
                     }
+                } else if (mode.localDisk) {
+                    // ★ LOCAL：本地 fsync → 入上传队列 → 应用 → ACK。
+                    // 对象存储的 PUT 不在提交路径上；只要本地盘还在，进程崩溃也不丢。
+                    // 队列满时 `send` 会挂住——这就是背压：问题表现为写入变慢，
+                    // 而不是本地盘被未上传的 WAL 撑爆。
+                    val sp = spool ?: error("commit_mode=local 缺少本地 WAL 暂存区")
+                    sp.append(mySeq, encoded)
+                    uploads.send(
+                        Upload(mySeq, key, encoded, batches.size, batches.sumOf { it.ops.size.toLong() }),
+                    )
+                    Metrics.localWalPendingInc()
+                    // 本地已持久化（进程崩溃可恢复），但对象存储上还没有——
+                    // 所以 `durable` 仍报 false，调用方不应把它当成失败。
+                    durableSeq.set(mySeq)
+                    onCommitted(batches)
+
+                    val now = System.nanoTime()
+                    for (p in pending) {
+                        Metrics.commitDuration.observe((now - p.startedNanos) / 1e9)
+                        p.done.complete(CommitResult(mySeq, durable = false))
+                    }
                 } else {
                     // ★ ASYNC：交出去 → 应用 → ACK。两步顺序都不能反：
                     //  · `onCommitted` 必须在提交序上执行（行数增量靠它算对）；
@@ -540,7 +593,7 @@ class WalWriter(
     }
 
     /**
-     * ASYNC 的后台上传。**按序号顺序**逐批 PUT，一批落盘后才动下一批。
+     * ASYNC / LOCAL 的后台上传。**按序号顺序**逐批 PUT，一批落盘后才动下一批。
      *
      * 为什么失败要无限重试：此刻客户端已经拿到成功了，把这一批扔掉就是
      * 「静默丢数据」——比让写入变慢坏得多。背压来自 [uploads] 的容量：
@@ -554,20 +607,29 @@ class WalWriter(
                 try {
                     store.put(u.key, u.bytes)
                     Metrics.onGroupCommit(u.batches, u.ops)
-                    Metrics.asyncCommitDurable()
+                    if (mode.localDisk) {
+                        // 落盘之后才能删本地文件：顺序反了，崩溃就会丢一批已 ACK 的写入。
+                        spool?.delete(u.seq)
+                        Metrics.localWalPendingDec()
+                    } else {
+                        Metrics.asyncCommitDurable()
+                    }
                     durableSeq.set(u.seq)
                     break
                 } catch (c: CancellationException) {
                     throw c
                 } catch (t: Throwable) {
                     attempt++
-                    Metrics.asyncCommitPutFailure()
-                    // 关闭时不再无限重试：3 次还不成就算丢（计数 + 严重日志）。
-                    // 这是 RPO > 0 的真实代价，必须能变得**可见**。
+                    if (mode.localDisk) Metrics.localWalUploadFailure() else Metrics.asyncCommitPutFailure()
+                    // 关闭时不再无限重试：3 次还不成就算放弃。
+                    // LOCAL 模式下这不是丢数据——本地文件还在，下次启动 [LocalWalSpool.recover]
+                    // 会把它补传；ASYNC 模式才是真的丢（RPO > 0 的代价）。
                     if (closed.get() && attempt >= 3) {
-                        Metrics.asyncCommitLost()
+                        if (!mode.localDisk) Metrics.asyncCommitLost()
                         System.err.println(
-                            "[yb] 严重: commit_mode=async 关闭前仍有 WAL 对象未落盘，已放弃 ${u.key}：$t",
+                            "[yb] 严重: commit_mode=${mode.name.lowercase()} 关闭前仍有 WAL 对象未落盘，" +
+                                "已放弃 ${u.key}：$t" +
+                                if (mode.localDisk) "（本地副本保留，下次启动会补传）" else "",
                         )
                         break
                     }

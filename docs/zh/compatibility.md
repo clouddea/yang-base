@@ -473,18 +473,35 @@ SET NAMES gbk;   -- ✗ 1115 Unknown character set: 'gbk'
 生产环境依赖对象存储语义"是最危险的一类缺陷来源（设计文档 §3.3）。
 带了标志会打一条醒目警告后继续。
 
-### 4.5.3 提交档（`commit-mode`）：出厂 `sync`，`batch` 与 `async` 按需选择
+### 4.5.3 提交档（`commit-mode`）：出厂 `sync`，`batch`、`local` 与 `async` 按需选择
 
 | 档位 | 状态 | 语义 |
 |---|---|---|
 | `sync` | ✅ **出厂默认** | 组提交写者等 PUT 落盘后才 ACK。**RPO = 0**（攒批窗口 5ms / 256KB） |
 | `batch` | ✅ 可用 | 高吞吐导入用；**同样等落盘，RPO = 0**，只是窗口更宽（50ms / 4MB）⇒ 摊薄更多 PUT、单事务延迟更高 |
+| `local` | ⚠️ 可用，**必须显式声明** | 先写**本地磁盘 WAL 并 fsync** 再 ACK，后台按序补传对象存储。**进程崩溃 RPO = 0；节点/磁盘丢失 RPO > 0**；跨 CN 可见性晚一个往返 |
 | `async` | ⚠️ 可用，**必须显式声明** | PUT **发起后**即 ACK（不等它完成），落盘由后台协程完成。**RPO > 0**：崩溃会丢失「已 ACK 但未落盘」的那部分 |
 
 ```bash
-# 部署级设置，只能在这里选：sync（默认）/ batch / async
+# 部署级设置，只能在这里选：sync（默认）/ batch / local / async
 ./gradlew :yb-server:run --args="--s3-bucket my-bucket --commit-mode batch"
 ```
+
+**`local`：本地磁盘 WAL + 后台上传**（提交路径不再吃对象存储的 RTT）：
+
+```bash
+./gradlew :yb-server:run --args="--s3-bucket my-bucket --commit-mode local --local-wal-dir /mnt/nvme/yb-wal"
+```
+
+- 先把批次追加到 `<local-wal-dir>/{table}/{partition}/e{epoch}/{seq}.wal` 并 `fsync`，然后才 ACK；
+  后台协程按序号 PUT 成对象，**PUT 成功后才删本地副本**。
+- **进程崩溃 RPO = 0**：重启时先把本地待传批补传，再做 WAL 重放，已 ACK 的写入不会少。
+- **节点/磁盘丢失 RPO > 0**：未补传的批只在那块盘上。**不要把目录放在 tmpfs 上**；
+  CN 随时可销毁重建的部署，要么接受节点故障丢尾部，要么留在 `sync`。
+- **跨 CN 可见性晚一个往返**，与 `async` 相同。
+- 背压：上传队列有界（64 批），队列满时组提交循环挂住，而不是内存无限涨。
+- 观测：`yb_local_wal_pending_batches`（已 ACK、仍只在本地）、
+  `yb_local_wal_recovered_total`（非零 = 上个进程崩过且恢复生效）。
 
 **`async` 到底放弃了什么**（三件事，缺一不可地说清）：
 
@@ -554,7 +571,7 @@ MySQL 也是这样——`CLIENT_MULTI_STATEMENTS` 是一个让客户端声明
 | DDL | 部分场景锁表 | 全部在线（元数据操作），建索引也是（§8.7） |
 | 唯一约束的实现 | next-key lock | 索引分片上的原子判重（跨分片多一次 RTT） |
 | **字符串比较 / 排序规则** | 按列的 collation，默认 `utf8mb4_0900_ai_ci`（大小写不敏感） | **一律二进制序**（等价 `utf8mb4_bin`）；上报的 collation 名与实际语义不符，**见 4.3.1** |
-| **提交档** | — | 部署级 `--commit-mode`：`sync`（默认）/ `batch` / `async`。`async` 的 RPO > 0 且跨 CN 可见性晚一个往返，**见 4.5.3** |
+| **提交档** | — | 部署级 `--commit-mode`：`sync`（默认）/ `batch` / `local` / `async`。`local` 对进程崩溃 RPO=0、对节点丢失 RPO>0；`async` 的 RPO > 0 且跨 CN 可见性晚一个往返，**见 4.5.3** |
 | `ORDER BY` 的 NULL 位置 | NULL 最小 | 与 MySQL 一致 |
 | 自增列显式插入大值后的下一个值 | 值 + 1 | 值 + 1（✅ 一致） |
 | `information_schema` 覆盖度 | 完整 | 常用视图齐全，细节字段可能为空 |

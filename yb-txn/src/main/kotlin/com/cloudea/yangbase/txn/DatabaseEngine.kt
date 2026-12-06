@@ -80,6 +80,11 @@ class DatabaseEngine(
     val allowNonAtomicPointerSwitch: Boolean = false,
     private val memtableCapacity: Long = 32L * 1024 * 1024,
     /**
+     * `commit_mode=local` 的本地 WAL 暂存根目录。其它模式下忽略。
+     * 建议放在本地 NVMe（不要放 tmpfs：那就把「进程崩溃不丢」的承诺也丢了）。
+     */
+    private val localWalDir: java.nio.file.Path? = null,
+    /**
      * 二级缓存（本地 NVMe，设计文档 §6.7）。
      *
      * 没有它时，CN 一重启 BlockCache 就全空，重建之后的一段时间里所有读都打回
@@ -229,6 +234,7 @@ class DatabaseEngine(
                 nodeId = nodeId,
                 scope = scope,
                 commitMode = commitMode,
+                localWalDir = localWalDir,
                 exactCount = table.exactCount,
                 memtableCapacity = memtableCapacity,
                 countColumns = countColumnsOf(table),
