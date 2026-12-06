@@ -26,6 +26,14 @@ pretending not to have any.
 - MS client retry accounting by reason; failovers and lease-invalidations are now visible on
   `/metrics` (first step of #30).
 
+### Changed
+
+- **Idle-shard eviction is now paced and jittered.** Each sweep evicts at most 2 shards
+  (oldest-last-used first) and the scan interval has ±10% jitter. Previously a batch of shards
+  going idle together would flush dozens of 32 MiB MemTables in one tick — a textbook CPU/memory
+  spike. Lease renewal intervals also carry ±10% jitter so shards opened together do not send
+  their conditional writes in lockstep.
+
 ### Known issues
 
 - `commit_mode=local` needs a **persistent** local disk. On deployments where a CN's disk is

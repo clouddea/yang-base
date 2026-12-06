@@ -376,7 +376,12 @@ class LsmStore(
         leaseJob = scope.launch {
             while (!leaseLost) {
                 val cur = lease ?: return@launch
-                delay((cur.remainingMillis().coerceAtLeast(0) / 2).coerceAtLeast(200))
+                // 续租间隔加 ±10% 抖动：否则同一时刻打开的一批分片会在同一个 tick
+                // 集体发条件写，形成周期性请求/CPU 尖刺。抖动只影响「什么时候续」，
+                // 不影响「续得够不够勤」（基准仍是一半剩余期）。
+                val base = (cur.remainingMillis().coerceAtLeast(0) / 2).coerceAtLeast(200)
+                val jitter = (base / 10).coerceAtLeast(1)
+                delay(base + kotlin.random.Random.nextLong(-jitter, jitter + 1))
                 var attempt = 0
                 while (true) {
                     try {

@@ -291,19 +291,36 @@ class DatabaseEngine(
      * fencing 的常规路径，不是特例。
      *
      * @param idleMillis 多久没用过就淘汰。0 表示关闭淘汰（测试与小规模部署可用）
+     * @param intervalMillis 扫描间隔。每次只淘汰 [maxEvictionsPerTick] 个，
+     *   避免「一批分片同时空闲」时在一个 tick 里连续 flush 几十个 32MiB 的 MemTable——
+     *   那正是 CPU/内存尖刺的典型来源。急不得：它们已经空闲，多等几分钟没有代价。
      */
-    fun startIdleEviction(idleMillis: Long = 15 * 60 * 1000, intervalMillis: Long = 60_000): Job? {
+    fun startIdleEviction(
+        idleMillis: Long = 15 * 60 * 1000,
+        intervalMillis: Long = 60_000,
+        maxEvictionsPerTick: Int = 2,
+    ): Job? {
         if (idleMillis <= 0) return null
         return scope.launch {
             while (true) {
-                delay(intervalMillis)
+                // 加抖动：同机多个引擎/多轮启动时不要把扫描对齐到同一毫秒
+                val jitter = (intervalMillis / 10).coerceAtLeast(1)
+                delay(intervalMillis + kotlin.random.Random.nextLong(-jitter, jitter + 1))
                 val now = System.currentTimeMillis()
-                for ((k, lsm) in shards.entries.toList()) {
-                    if (now - lsm.lastUsedMillis < idleMillis) continue
+                var evictedThisTick = 0
+                // 按最后使用时间升序：优先淘汰最久没碰的，避免某些分片永远轮不到
+                val candidates = shards.entries
+                    .filter { now - it.value.lastUsedMillis >= idleMillis }
+                    .sortedBy { it.value.lastUsedMillis }
+                for ((k, lsm) in candidates) {
+                    if (maxEvictionsPerTick > 0 && evictedThisTick >= maxEvictionsPerTick) break
                     // 从表里摘掉再关：close 期间可能有并发读进来，让它重新开一个即可
                     if (!shards.remove(k, lsm)) continue
                     runCatching { lsm.close() }
-                        .onSuccess { Metrics.onShardEvicted() }
+                        .onSuccess {
+                            evictedThisTick++
+                            Metrics.onShardEvicted()
+                        }
                         .onFailure {
                             System.err.println("[yb] 淘汰空闲分片 $k 失败（下次访问会重新打开）：${it.message}")
                         }
